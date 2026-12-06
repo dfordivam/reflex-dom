@@ -48,6 +48,8 @@ module Reflex.Dom.Builder.Immediate
   ( HydrationDomBuilderT (..)
   , HydrationDomBuilderEnv (..)
   , HydrationMode (..)
+  , RenderQueue
+  , newRenderQueue
   , HydrationRunnerT (..)
   , runHydrationRunnerT
   , runHydrationRunnerTWithFailure
@@ -244,7 +246,13 @@ data HydrationDomBuilderEnv t m = HydrationDomBuilderEnv
   -- ^ In hydration mode? Should be switched to `HydrationMode_Immediate` after hydration is finished
   , _hydrationDomBuilderEnv_switchover :: !(Event t ())
   , _hydrationDomBuilderEnv_delayed :: {-# UNPACK #-} !(IORef (HydrationRunnerT t m ()))
+  , _hydrationDomBuilderEnv_renderQueue :: {-# UNPACK #-} !RenderQueue
   }
+
+type RenderQueue = IORef [JSM ()]
+
+newRenderQueue :: MonadIO m => m RenderQueue
+newRenderQueue = liftIO $ newIORef []
 
 -- | A monad for DomBuilder which just gets the results of children and pushes
 -- work into an action that is delayed until after postBuild (to match the
@@ -296,14 +304,14 @@ localRunner (HydrationRunnerT m) s parent = do
 {-# INLINABLE runHydrationRunnerT #-}
 runHydrationRunnerT
   :: (MonadRef m, Ref m ~ IORef, PerformEvent t m, MonadFix m, MonadReflexCreateTrigger t m, MonadJSM m, MonadJSM (Performable m))
-  => HydrationRunnerT t m a -> Maybe Node -> Node -> Chan [DSum (EventTriggerRef t) TriggerInvocation] -> m a
+  => HydrationRunnerT t m a -> Maybe Node -> Node -> RenderQueue -> Chan [DSum (EventTriggerRef t) TriggerInvocation] -> m a
 runHydrationRunnerT m = runHydrationRunnerTWithFailure m (pure ())
 
 {-# INLINABLE runHydrationRunnerTWithFailure #-}
 runHydrationRunnerTWithFailure
   :: (MonadRef m, Ref m ~ IORef, PerformEvent t m, MonadFix m, MonadReflexCreateTrigger t m, MonadJSM m, MonadJSM (Performable m))
-  => HydrationRunnerT t m a -> IO () -> Maybe Node -> Node -> Chan [DSum (EventTriggerRef t) TriggerInvocation] -> m a
-runHydrationRunnerTWithFailure (HydrationRunnerT m) onFailure s parent events = flip runDomRenderHookT events $ flip runReaderT parent $ do
+  => HydrationRunnerT t m a -> IO () -> Maybe Node -> Node -> RenderQueue -> Chan [DSum (EventTriggerRef t) TriggerInvocation] -> m a
+runHydrationRunnerTWithFailure (HydrationRunnerT m) onFailure s parent renderQueue events = (\x -> runDomRenderHookT x renderQueue events) $ flip runReaderT parent $ do
   (a, s') <- runStateT m (HydrationState s False)
   traverse_ removeSubsequentNodes $ _hydrationState_previousNode s'
   when (_hydrationState_failed s') $ liftIO $ putStrLn "reflex-dom warning: hydration failed: the DOM was not as expected at switchover time. This may be due to invalid HTML which the browser has altered upon parsing, some external JS altering the DOM, or the page being served from an outdated cache."
@@ -361,18 +369,26 @@ newtype DomRenderHookT t m a = DomRenderHookT { unDomRenderHookT :: RequesterT t
 runDomRenderHookT
   :: (MonadFix m, PerformEvent t m, MonadReflexCreateTrigger t m, MonadJSM (Performable m), MonadRef m, Ref m ~ IORef)
   => DomRenderHookT t m a
+  -> RenderQueue
   -> Chan [DSum (EventTriggerRef t) TriggerInvocation]
   -> m a
-runDomRenderHookT (DomRenderHookT a) events = do
+runDomRenderHookT (DomRenderHookT a) renderQueue events = do
   flip runTriggerEventT events $ do
     rec (result, req) <- runRequesterT a rsp
-        rsp <- performEventAsync $ ffor req $ \rm f -> liftJSM $ runInAnimationFrame f $
-          traverseRequesterData (fmap Identity) rm
+        rsp <- performEventAsync $ ffor req $ \rm f -> liftJSM $ enqueueRenderJob $ do
+          v <- synchronously $ traverseRequesterData (fmap Identity) rm
+          void . liftIO $ f v
     return result
   where
-    runInAnimationFrame f x = void . DOM.inAnimationFrame' $ \_ -> do
-        v <- synchronously x
-        void . liftIO $ f v
+    -- Coalesce render jobs into one animation frame per queue: only the job that
+    -- finds the queue empty requests a frame, and that frame drains the queue.
+    -- The queue belongs to this widget run, so a frame that never fires (its
+    -- page was closed) can only stall this widget run, never another one.
+    enqueueRenderJob job = do
+      wasEmpty <- liftIO $ atomicModifyIORef' renderQueue $ \old -> (job : old, null old)
+      when wasEmpty $ void $ DOM.inAnimationFrame' $ \_ -> do
+        jobs <- liftIO $ atomicModifyIORef' renderQueue $ \js -> ([], js)
+        sequence_ $ reverse jobs
 
 instance MonadTrans (DomRenderHookT t) where
   {-# INLINABLE lift #-}
@@ -399,7 +415,7 @@ runHydrationDomBuilderT
   -> HydrationDomBuilderEnv t m
   -> Chan [DSum (EventTriggerRef t) TriggerInvocation]
   -> m a
-runHydrationDomBuilderT (HydrationDomBuilderT a) env = runDomRenderHookT (runReaderT a env)
+runHydrationDomBuilderT (HydrationDomBuilderT a) env = runDomRenderHookT (runReaderT a env) (_hydrationDomBuilderEnv_renderQueue env)
 
 instance (RawDocument (DomBuilderSpace (HydrationDomBuilderT s t m)) ~ Document, Monad m) => HasDocument (HydrationDomBuilderT s t m) where
   {-# INLINABLE askDocument #-}
