@@ -53,7 +53,8 @@ import Text.Encoding.Z
 #endif
 
 #else
-import GHCJS.DOM.Types (MonadJSM (..), runJSM)
+import GHCJS.DOM.Types (MonadJSM (..))
+import Language.Javascript.JSaddle.Types (runJSMCheap)
 #endif
 
 import Control.Monad.Exception
@@ -150,5 +151,5 @@ newtype JSContextSingleton x = JSContextSingleton { unJSContextSingleton :: JSCo
 instance MonadIO m => MonadJSM (WithJSContextSingleton x m) where
   liftJSM' f = do
     wv <- WithJSContextSingleton ask
-    runJSM f $ unJSContextSingleton wv
+    runJSMCheap f $ unJSContextSingleton wv
 #endif

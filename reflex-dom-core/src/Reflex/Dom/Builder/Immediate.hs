@@ -161,6 +161,7 @@ import GHCJS.DOM.Types (liftJSM, askJSM, runJSM, JSM, MonadJSM, FocusEvent, IsEl
 import GHCJS.DOM.UIEvent
 #ifndef ghcjs_HOST_OS
 import qualified Language.Javascript.JSaddle as JS
+import Language.Javascript.JSaddle.Types (runJSMCheap)
 #endif
 import Reflex.Adjustable.Class
 import Reflex.Class as Reflex
@@ -230,6 +231,15 @@ instance MonadJSM m => MonadJSM (HydrationDomBuilderT s t m) where
 instance MonadJSM m => MonadJSM (DomRenderHookT t m) where
   {-# INLINABLE liftJSM' #-}
   liftJSM' = lift . liftJSM'
+#endif
+
+-- | Use jsaddle's faster 'runJSMCheap' which does not do catchError internally
+{-# INLINE runJSMCompat #-}
+runJSMCompat :: MonadIO m => JSM a -> DOM.JSContextRef -> m a
+#ifdef ghcjs_HOST_OS
+runJSMCompat = runJSM
+#else
+runJSMCompat = runJSMCheap
 #endif
 
 data HydrationDomBuilderEnv t m = HydrationDomBuilderEnv
@@ -638,7 +648,7 @@ triggerBody ctx cfg events eventTriggerRefs e (WrapArg en) t = case DMap.lookup 
     writeIORef r $ Just t
     return $ do
       writeIORef r Nothing
-  Nothing -> (`runJSM` ctx) <$> (`runJSM` ctx) (elementOnEventName en e $ do
+  Nothing -> (`runJSMCompat` ctx) <$> (`runJSMCompat` ctx) (elementOnEventName en e $ do
     evt <- DOM.event
     mv <- lift $ unGhcjsEventHandler handler (en, GhcjsDomEvent evt)
     case mv of
@@ -2637,7 +2647,7 @@ wrapDomEventMaybe :: (TriggerEvent t m, MonadJSM m)
                   -> m (Event t a)
 wrapDomEventMaybe el elementOnevent getValue = do
   ctx <- askJSM
-  newEventWithLazyTriggerWithOnComplete $ \trigger -> (`runJSM` ctx) <$> (`runJSM` ctx) (elementOnevent el $ do
+  newEventWithLazyTriggerWithOnComplete $ \trigger -> (`runJSMCompat` ctx) <$> (`runJSMCompat` ctx) (elementOnevent el $ do
     mv <- getValue
     forM_ mv $ \v -> liftIO $ trigger v $ return ())
 
@@ -2651,7 +2661,7 @@ wrapDomEventsMaybe target handlers onEventName = do
   ctx <- askJSM
   eventChan <- askEvents
   e <- lift $ newFanEventWithTrigger $ \(WrapArg en) -> withIsEvent en
-    (((`runJSM` ctx) <$>) . (`runJSM` ctx) . subscribeDomEvent (onEventName en target) (handlers en) eventChan)
+    (((`runJSMCompat` ctx) <$>) . (`runJSMCompat` ctx) . subscribeDomEvent (onEventName en target) (handlers en) eventChan)
   return $! e
 
 {-# INLINABLE getKeyEvent #-}
